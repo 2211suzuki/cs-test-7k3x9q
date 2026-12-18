@@ -101,6 +101,18 @@
     padding: 16px;
     background: #000;
   }
+  #dropZone {
+    border: 2px dashed #999;
+    border-radius: 8px;
+    padding: 14px;
+    text-align: center;
+    color: #555;
+    background: #fff;
+    cursor: pointer;
+    margin: 8px 0;
+    font-size: 13px;
+  }
+  #dropZone.over { background: #e8f3ff; border-color: #3b82f6; }
   .camera-controls button {
     font-size: 17px;
     padding: 12px 22px;
@@ -116,6 +128,8 @@
   Canny相当のエッジ検出+輪郭抽出を純粋なJavaScriptで再実装しています。外れた場合は手動補正（ルーペ付き）で仕上げてください。
 </p>
 
+<div id="dropZone">ここに画像をドラッグ&ドロップ（クリック／タップでも選択できます）</div>
+
 <div id="controls">
   <input type="file" id="fileInput" accept="image/*" capture="environment">
   <button id="liveCameraBtn">📷 ガイド枠付きで撮影</button>
@@ -130,6 +144,7 @@
     <div id="guideBox" class="guide-box"></div>
   </div>
   <div class="camera-controls">
+    <button id="guideRotateBtn">🔄 枠の縦横切替</button>
     <button id="captureBtn">📸 この位置で撮影</button>
     <button id="cancelCameraBtn">キャンセル</button>
   </div>
@@ -252,7 +267,9 @@
 // ==========================================================
 // 定数
 // ==========================================================
-const MAX_WORKING_SIZE = 1200;       // 処理用に縮小する最大辺(px)
+const MAX_WORKING_SIZE = 1200;       // 角検出用に縮小する最大辺(px)
+const MAX_FULL_SIZE = 3200;          // スキャン(補正)用に保持する高解像度画像の最大辺(px)
+const MAX_OUTPUT_LONG_SIDE = 2000;   // 補正後画像の長辺の上限(px)
 const MIN_COMPONENT_AREA_RATIO = 0.10; // 画像全体の何%以上の面積を持つ成分だけを候補にするか
 // 以下2つは「画面上での見た目のpx数」。キャンバス内部解像度がスマホ画面より
 // 大きい場合、CSSで縮小表示されるため、内部解像度に対する固定値だと
@@ -268,6 +285,9 @@ const LOUPE_ZOOM = 2.5;              // ルーペの拡大倍率
 // 状態
 // ==========================================================
 let baseCanvas = document.createElement("canvas"); // 縮小済みの元画像を保持する非表示キャンバス
+let fullCanvas = document.createElement("canvas"); // 補正用の高解像度画像(baseCanvasと同じ縦横比)
+let guideCorners = null;  // ガイド枠撮影時の四隅(baseCanvas座標系)。ファイル読込時はnull
+let guidePortrait = false; // ガイド枠を縦向きにするか
 let corners = null;       // [{x,y} tl, tr, br, bl] 検出/手動補正後の四隅（baseCanvas座標系）
 let draggingIndex = -1;
 
@@ -284,6 +304,7 @@ const cameraOverlay = document.getElementById("cameraOverlay");
 const cameraVideo = document.getElementById("cameraVideo");
 const guideBox = document.getElementById("guideBox");
 const captureBtn = document.getElementById("captureBtn");
+const guideRotateBtn = document.getElementById("guideRotateBtn");
 const cancelCameraBtn = document.getElementById("cancelCameraBtn");
 
 function setStatus(msg) {
@@ -302,6 +323,12 @@ function setupBaseCanvasFromSource(srcEl, nativeWidth, nativeHeight) {
   baseCanvas.height = h;
   baseCanvas.getContext("2d").drawImage(srcEl, 0, 0, w, h);
 
+  // 補正用の高解像度版(角検出は縮小版、スキャンはこちらから切り出す)
+  const fullScale = Math.min(1, MAX_FULL_SIZE / Math.max(nativeWidth, nativeHeight));
+  fullCanvas.width = Math.max(1, Math.round(nativeWidth * fullScale));
+  fullCanvas.height = Math.max(1, Math.round(nativeHeight * fullScale));
+  fullCanvas.getContext("2d").drawImage(srcEl, 0, 0, fullCanvas.width, fullCanvas.height);
+
   sourceCanvas.width = w;
   sourceCanvas.height = h;
   outputCanvas.width = 0;
@@ -315,30 +342,53 @@ function setupBaseCanvasFromSource(srcEl, nativeWidth, nativeHeight) {
 // input[type=file] に capture="environment" を付けているため、
 // iPhone Safariでは自動的にリアカメラでの撮影UIが起動する。
 // ==========================================================
-fileInput.addEventListener("change", (e) => {
-  const file = e.target.files[0];
+function loadImageFile(file) {
   if (!file) return;
+  if (!file.type || !file.type.startsWith("image/")) {
+    setStatus("エラー: 画像ファイルを選択してください。");
+    return;
+  }
 
   const img = new Image();
   img.onload = () => {
-    // 長辺が MAX_WORKING_SIZE を超える場合は縮小する
-    // （OCRは後段で行うため、角検出の速度と精度のバランスを優先）
+    // 角検出用は長辺 MAX_WORKING_SIZE に縮小、スキャン用は MAX_FULL_SIZE まで高解像度で保持する
     const { w, h } = setupBaseCanvasFromSource(img, img.width, img.height);
 
     corners = null;
+    guideCorners = null;
     drawBase();
 
     detectBtn.disabled = false;
     warpBtn.disabled = true;
     downloadBtn.disabled = true;
-    setStatus(`画像を読み込みました（${w}×${h}px に縮小して処理します）。自動検出を実行します…`);
+    setStatus(`画像を読み込みました（検出は${w}×${h}pxで処理、スキャンは${fullCanvas.width}×${fullCanvas.height}pxから切り出します）。自動検出を実行します…`);
 
     // 画像読み込み完了後、①自動検出を自動的に実行する
     runAutoDetect();
   };
   img.onerror = () => setStatus("エラー: 画像の読み込みに失敗しました。");
   img.src = URL.createObjectURL(file);
+}
+
+fileInput.addEventListener("change", (e) => {
+  loadImageFile(e.target.files[0]);
 });
+
+// ドラッグ&ドロップ(標準機能)
+const dropZone = document.getElementById("dropZone");
+["dragenter", "dragover"].forEach((ev) =>
+  dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.add("over"); })
+);
+["dragleave", "drop"].forEach((ev) =>
+  dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.remove("over"); })
+);
+dropZone.addEventListener("drop", (e) => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  loadImageFile(f);
+});
+dropZone.addEventListener("click", () => fileInput.click());
+// ゾーン外へのドロップでブラウザが画像ページへ遷移するのを防ぐ
+["dragover", "drop"].forEach((ev) => window.addEventListener(ev, (e) => e.preventDefault()));
 
 // ==========================================================
 // ①' ライブカメラ撮影(名刺枠ガイド付き)
@@ -375,11 +425,12 @@ function updateGuideBoxLayout() {
   const wrapRect = cameraVideo.parentElement.getBoundingClientRect();
   const map = computeContainMapping(nativeW, nativeH, wrapRect.width, wrapRect.height);
 
+  const aspect = guidePortrait ? 1 / CARD_ASPECT_RATIO : CARD_ASPECT_RATIO; // 縦向きは縦長の枠
   let guideW = map.dispW * GUIDE_FILL_RATIO;
-  let guideH = guideW / CARD_ASPECT_RATIO;
+  let guideH = guideW / aspect;
   if (guideH > map.dispH * GUIDE_FILL_RATIO) {
     guideH = map.dispH * GUIDE_FILL_RATIO;
-    guideW = guideH * CARD_ASPECT_RATIO;
+    guideW = guideH * aspect;
   }
   const guideLeft = map.offsetX + (map.dispW - guideW) / 2;
   const guideTop = map.offsetY + (map.dispH - guideH) / 2;
@@ -400,10 +451,15 @@ function updateGuideBoxLayout() {
   ];
 }
 
+guideRotateBtn.addEventListener("click", () => {
+  guidePortrait = !guidePortrait;
+  updateGuideBoxLayout();
+});
+
 async function startCamera() {
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } },
       audio: false,
     });
   } catch (err) {
@@ -440,6 +496,7 @@ captureBtn.addEventListener("click", () => {
 
   const { w, h, scale } = setupBaseCanvasFromSource(cameraVideo, nativeW, nativeH);
   corners = nativeCorners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+  guideCorners = corners.map((p) => ({ x: p.x, y: p.y }));
 
   drawBase();
   detectBtn.disabled = false;
@@ -448,7 +505,7 @@ captureBtn.addEventListener("click", () => {
   setStatus(
     `撮影しました（${w}×${h}px）。ガイド枠の位置を四隅の初期値にしています。` +
     "名刺の実際の角とズレている場合は、赤い点をドラッグして微調整してから「②スキャン実行」を押してください。" +
-    "（「①自動検出」を押せば、自動検出結果で上書きすることもできます）"
+    "（「①自動検出」を押すと、ガイド枠の近くで四隅を精密化します。大きく外れた結果は採用せず、ガイド枠を維持します）"
   );
 
   stopCamera();
@@ -467,6 +524,7 @@ captureBtn.addEventListener("click", () => {
 // 失敗している可能性が高い)は「検出失敗」とみなし、手動補正に回す
 // 妥当性チェックを追加した。
 // ==========================================================
+const GUIDE_MAX_DEVIATION_RATIO = 0.15; // ガイド枠の対角線に対する、検出四隅の平均ずれの許容比率
 const MAX_PLAUSIBLE_AREA_RATIO = 0.92; // 外接矩形の面積がこの比率を超えたら「画像全体を誤検出」とみなす
 const MIN_PLAUSIBLE_AREA_RATIO = 0.05; // 外接矩形の面積がこの比率未満なら「小さすぎる誤検出」とみなす
 
@@ -530,11 +588,31 @@ function runAutoDetect() {
       }
     }
 
+    // ガイド枠撮影後は、枠から大きく外れた検出結果(内部の帯・机の縁などの誤検出)を採用しない
+    let guideNote = "";
+    if (detected && guideCorners) {
+      const diag = Math.hypot(
+        guideCorners[2].x - guideCorners[0].x, guideCorners[2].y - guideCorners[0].y
+      );
+      let sum = 0;
+      for (let i = 0; i < 4; i++) {
+        sum += Math.hypot(detected[i].x - guideCorners[i].x, detected[i].y - guideCorners[i].y);
+      }
+      const meanErr = sum / 4 / diag;
+      if (meanErr > GUIDE_MAX_DEVIATION_RATIO) {
+        guideNote = `（検出結果はガイド枠から${(meanErr * 100).toFixed(0)}%ずれていたため不採用）`;
+        detected = null;
+      }
+    }
+
     const debugSuffix = houghFailed ? `\n[診断] Hough: ${houghDebugSnapshot}` : "";
 
     if (detected) {
       corners = detected; // 既に tl, tr, br, bl の順
       setStatus(`（${mode}検出）自動検出に成功しました。赤い点の位置がずれている場合はドラッグして補正してください。${debugSuffix}`);
+    } else if (guideCorners) {
+      corners = guideCorners.map((p) => ({ x: p.x, y: p.y }));
+      setStatus(`ガイド枠の位置を維持しました${guideNote}。必要なら赤い点をドラッグして補正してください。${debugSuffix}`);
     } else {
       // 検出失敗時は画像全体に少し余白を持たせた四隅を初期値にする（手動補正の起点）
       const margin = 0.05;
@@ -954,17 +1032,22 @@ function intersectLines(l1, l2) {
   return { x, y };
 }
 
-// 4点を tl, tr, br, bl の順に並べ替える(重心からの相対位置による)
+// 4点を tl, tr, br, bl の順に並べ替える。
+// 重心まわりの角度で時計回り(画面座標系)に並べたうえで、x+y が最小の点(=左上)を起点にする。
+// 旧実装は「左上=-135度」を前提としていたため、名刺のような横長四角形では
+// 左上が最後に回り、補正後の画像が90度回転する不具合があった。
 function orderQuadCorners(pts) {
   const cx = pts.reduce((s, p) => s + p.x, 0) / 4;
   const cy = pts.reduce((s, p) => s + p.y, 0) / 4;
-  const withAngle = pts.map((p) => ({ p, a: Math.atan2(p.y - cy, p.x - cx) }));
-  // 左上(-135度付近)を起点に時計回りに並べるため、-135度を基準に角度をシフトしてソート
-  withAngle.sort((a, b) => {
-    const norm = (a) => ((a - (-Math.PI * 0.75) + Math.PI * 2) % (Math.PI * 2));
-    return norm(a.a) - norm(b.a);
-  });
-  return withAngle.map((w) => w.p);
+  const cw = pts
+    .map((p) => ({ p, a: Math.atan2(p.y - cy, p.x - cx) }))
+    .sort((u, v) => u.a - v.a)
+    .map((w) => w.p); // 画面座標(yが下向き)では角度昇順=時計回り
+  let start = 0;
+  for (let i = 1; i < 4; i++) {
+    if (cw[i].x + cw[i].y < cw[start].x + cw[start].y) start = i;
+  }
+  return [0, 1, 2, 3].map((k) => cw[(start + k) % 4]);
 }
 
 function clampPoint(p, width, height) {
@@ -1407,7 +1490,9 @@ function drawLoupe(ctx, pos) {
 warpBtn.addEventListener("click", () => {
   if (!corners) return;
   try {
-    warpCard(baseCanvas, corners, outputCanvas);
+    const k = fullCanvas.width / baseCanvas.width;
+    const scaled = corners.map((p) => ({ x: p.x * k, y: p.y * k }));
+    warpCard(fullCanvas, scaled, outputCanvas);
     downloadBtn.disabled = false;
     setStatus("スキャン完了。結果を確認し、問題なければPNGで保存してください。");
   } catch (err) {
@@ -1488,11 +1573,15 @@ function warpCard(canvasEl, cornerPts, outCanvasEl) {
 
   const widthTop = Math.hypot(tr.x - tl.x, tr.y - tl.y);
   const widthBottom = Math.hypot(br.x - bl.x, br.y - bl.y);
-  const outW = Math.max(1, Math.round(Math.max(widthTop, widthBottom)));
+  let outW = Math.max(1, Math.round(Math.max(widthTop, widthBottom)));
 
   const heightLeft = Math.hypot(bl.x - tl.x, bl.y - tl.y);
   const heightRight = Math.hypot(br.x - tr.x, br.y - tr.y);
-  const outH = Math.max(1, Math.round(Math.max(heightLeft, heightRight)));
+  let outH = Math.max(1, Math.round(Math.max(heightLeft, heightRight)));
+  // 長辺が上限を超える場合は縮小して出力(処理時間・PNG容量の抑制)
+  const cap = Math.min(1, MAX_OUTPUT_LONG_SIDE / Math.max(outW, outH));
+  outW = Math.max(1, Math.round(outW * cap));
+  outH = Math.max(1, Math.round(outH * cap));
 
   const srcPts = [tl, tr, br, bl];
   const dstPts = [
