@@ -1,0 +1,1547 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>名刺スキャン：角検出プロトタイプ（エッジベース検出・依存ライブラリなし）</title>
+<style>
+  body {
+    font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 16px;
+    background: #f5f5f5;
+    color: #222;
+  }
+  h1 { font-size: 20px; }
+  h3 { font-size: 15px; margin: 8px 0 4px; }
+  #controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0;
+  }
+  button, input[type=file] {
+    padding: 10px 14px;
+    font-size: 14px;
+    border-radius: 6px;
+    border: 1px solid #999;
+    background: #fff;
+    cursor: pointer;
+  }
+  button:disabled { color: #aaa; cursor: not-allowed; }
+  #status {
+    padding: 10px;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  .canvasBox {
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    padding: 8px;
+    margin-bottom: 12px;
+    overflow-x: auto;
+  }
+  canvas {
+    max-width: 100%;
+    touch-action: none; /* ドラッグ操作をブラウザのスクロールと競合させない */
+    border: 1px solid #ccc;
+  }
+  .note {
+    font-size: 12px;
+    color: #666;
+    margin: 4px 0 12px;
+  }
+
+  /* ==========================================================
+     ライブカメラ撮影ガイド (name-card capture guide)
+     ------------------------------------------------------------
+     GAS(Google Apps Script)のHtmlServiceはiframeサンドボックス内で
+     getUserMediaが許可されないことを実機検証で確認済み(NotAllowedError)。
+     そのため撮影ガイド機能は、このスタンドアロンHTMLをHTTPS化して
+     直接ブラウザで動かす前提で実装している(HTTPでは同様にブロックされる
+     ため、serve_https.py 経由でのHTTPS配信が必須)。
+  ========================================================== */
+  .camera-overlay {
+    position: fixed;
+    inset: 0;
+    background: #000;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+  }
+  .camera-video-wrap {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    background: #000;
+  }
+  #cameraVideo {
+    width: 100%;
+    height: 100%;
+    object-fit: contain; /* containを使うことで、ガイド枠のnative座標変換を単純化している */
+    background: #000;
+  }
+  .guide-box {
+    position: absolute;
+    border: 3px solid #ff3b30;
+    border-radius: 10px;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55); /* ガイド外側を暗くして枠を強調 */
+    pointer-events: none;
+  }
+  .camera-controls {
+    display: flex;
+    justify-content: center;
+    gap: 16px;
+    padding: 16px;
+    background: #000;
+  }
+  .camera-controls button {
+    font-size: 17px;
+    padding: 12px 22px;
+  }
+</style>
+</head>
+<body>
+
+<h1>名刺スキャン：角検出プロトタイプ（エッジベース検出・依存ライブラリなし）</h1>
+<p class="note">
+  手順：①画像を選択／撮影 → ②「自動検出」→ 検出された赤い四隅を確認・必要ならドラッグで補正 → ③「スキャン実行」→ ④結果をPNG保存。<br>
+  ※ OpenCV.js(メインスレッド版・Web Worker版とも)はこの環境では実用にならなかったため撤去し、
+  Canny相当のエッジ検出+輪郭抽出を純粋なJavaScriptで再実装しています。外れた場合は手動補正（ルーペ付き）で仕上げてください。
+</p>
+
+<div id="controls">
+  <input type="file" id="fileInput" accept="image/*" capture="environment">
+  <button id="liveCameraBtn">📷 ガイド枠付きで撮影</button>
+  <button id="detectBtn" disabled>① 自動検出</button>
+  <button id="warpBtn" disabled>② スキャン実行（補正）</button>
+  <button id="downloadBtn" disabled>③ PNGで保存</button>
+</div>
+
+<div id="cameraOverlay" class="camera-overlay" style="display:none;">
+  <div class="camera-video-wrap">
+    <video id="cameraVideo" autoplay playsinline muted></video>
+    <div id="guideBox" class="guide-box"></div>
+  </div>
+  <div class="camera-controls">
+    <button id="captureBtn">📸 この位置で撮影</button>
+    <button id="cancelCameraBtn">キャンセル</button>
+  </div>
+</div>
+
+<div id="status">準備完了。名刺の画像を選択してください。</div>
+
+<div class="canvasBox">
+  <h3>入力画像（赤い点をドラッグして四隅を手動補正できます）</h3>
+  <canvas id="sourceCanvas"></canvas>
+</div>
+
+<div class="canvasBox">
+  <h3>補正後（トップダウン・OCR前段の出力）</h3>
+  <canvas id="outputCanvas"></canvas>
+</div>
+
+<script>
+"use strict";
+
+/*
+ * ============================================================
+ * 経緯（重要）
+ * ------------------------------------------------------------
+ * 1. 最初はOpenCV.js(WASM)をメインスレッドで使う版を作成したが、
+ *    実機で以下の問題が連続して発生した。
+ *      a. docs.opencv.org の opencv.js は Cross-Origin-Resource-Policy
+ *         により外部ページからの読み込みが403で拒否される。
+ *      b. jsDelivr経由の代替配布(@techstark/opencv-js)は読み込み自体は
+ *         成功するが、約8MBのWASMバイナリの同期コンパイルでメインスレッドが
+ *         長時間ブロックされ、ブラウザが「ページが応答しません」を表示する
+ *         (ユーザー環境で実機確認)。
+ * 2. そのため一旦、依存ライブラリなし(Otsuの2値化+連結成分)の実装に
+ *    切り替えたが、実際の名刺写真2枚でどちらも自動検出に失敗した。
+ *      a. 背景が複雑(キーボード・木目・衣類など明暗が3値以上に分かれる)
+ *      b. 名刺と背景の明暗差がほとんど無い
+ *    これはOtsuの2値化(明るさによる大域的な2クラス分類)という手法自体の
+ *    限界であり、実用に足る精度ではないと判断した。
+ * 3. 「メインスレッドが固まる」問題自体は、重い処理をWeb Worker
+ *    (バックグラウンドスレッド)に移すことで理論上は解決できる
+ *    (画面は固まらなくなった)。しかし実際にWeb Worker上でOpenCV.jsの
+ *    WASMコンパイルを行ったところ、60秒のタイムアウトを設けても
+ *    一切完了しなかった(数分待っても「準備完了」も「エラー」も出ない)。
+ *    ネットワーク取得(jsDelivrからの約8MB+約8MBのダウンロード)は
+ *    1秒未満で完了していることをNetworkタブで確認済みであり、
+ *    ボトルネックはダウンロード後のJS/WASM実行そのもの。
+ *    法人PCのセキュリティソフトによるリアルタイムスキャンなど、
+ *    この環境特有の要因で異常に遅くなっていると推測される。
+ *    setTimeoutによるタイムアウトは、真に同期的にブロックし続ける
+ *    処理には無力(イベントループに制御が戻らないと発火しないため)。
+ * 4. 以上より、OpenCV.js経由の高精度検出(WASM)はこの環境では実用不可と判断し、
+ *    Web Worker版を含めて完全に撤去した。
+ * 5. ただし「簡易検出(Otsuの2値化のみ)で妥協する」のではなく、Canny相当の
+ *    エッジ検出+輪郭抽出のロジックそのものを、WASMなしで純粋なJavaScript
+ *    として再実装した(下記「エッジベース検出」)。これにより、背景が
+ *    複雑な場合や名刺と背景の明暗差が小さい場合でも、明るさだけを見る
+ *    簡易版より高い精度を狙える。エッジベース検出が失敗した場合のみ、
+ *    明るさベースの簡易検出にフォールバックする。
+ *    さらに、検出結果が画像全体に近すぎる場合(誤検出の可能性が高い)は
+ *    失敗とみなす妥当性チェックも追加し、自信満々に間違った枠を
+ *    出さないようにした。
+ *
+ * 6. 実写真での検証の結果、名刺と背景の明暗差が非常に小さいケース
+ *    (例: 白い名刺+薄いグレーの机)では、境界の勾配強度が「1画素単位では」
+ *    背景ノイズの統計分布に埋もれてしまい、Otsuの閾値をどう調整しても
+ *    (単一閾値・二段階閾値のいずれでも)画素単位のエッジ判定では
+ *    原理的に分離できないことを実測で確認した。一方、境界に沿って
+ *    勾配強度を線状に積算すると、ノイズは方向がランダムなため
+ *    打ち消し合い、真の境界だけが一貫して積み上がって分離できることも
+ *    確認した。そこでHough変換(直線の(θ,ρ)投票空間に勾配強度を積算し、
+ *    ピークを直線候補として抽出する手法)を追加実装し、検出の第一候補と
+ *    した。勾配方向がそのままHough空間のθに一致することを利用し、
+ *    全θ走査を省略して計算量を抑えている。
+ *
+ * ライン(Hough変換)ベース検出のアルゴリズム（現在の第一候補）
+ * ------------------------------------------------------------
+ *  1. グレースケール化→ガウシアンブラー→Sobel勾配計算(既存処理を流用)
+ *  2. 各画素の勾配方向を法線方向とする直線として(θ,ρ)投票空間に
+ *     勾配強度を重みとして積算(θは勾配方向そのものを使うため全走査不要)
+ *  3. 投票空間から非最大抑制で強い直線候補を複数抽出
+ *  4. 最有力候補の角度を基準に、互いにほぼ平行な2本×互いにほぼ直交する
+ *     2組(計4本)を探索し、各組み合わせの交点から四隅の候補を作る
+ *  5. 画像全体に近すぎない(妥当性チェックを通る)候補のうち、
+ *     投票スコア(4本の直線強度の合計)が最大のものを採用する
+ *
+ * エッジベース検出のアルゴリズム（第二候補、Canny相当・依存ライブラリなし）
+ * ------------------------------------------------------------
+ *  1. グレースケール化 → ガウシアンブラー(5x5)
+ *  2. Sobelフィルタで勾配(gx, gy)と勾配強度を計算
+ *  3. 非最大抑制(NMS)でエッジを1px幅程度に細線化
+ *  4. 勾配強度のヒストグラムにOtsuの手法を適用し、エッジ/非エッジを自動判定
+ *     (参考: https://docs.opencv.org/4.13.0/d7/d4d/tutorial_py_thresholding.html )
+ *  5. エッジマスクを膨張し、小さな途切れをつなぐ
+ *  6. エッジで区切られた「非エッジ領域」を連結成分として抽出
+ *     (cv.findContoursが輪郭で囲まれた領域を見つけるのと同じ発想)。
+ *     画像の枠に接していない最大の成分を「名刺」の候補とする。
+ *  7. その成分に含まれる画素のうち、(x+y)の最小/最大、(x-y)の最小/最大を
+ *     取る点を、それぞれ左上・右下・右上・左下の角の推定値とする。
+ *
+ * 簡易検出のアルゴリズム（フォールバック、明るさのみ）
+ * ------------------------------------------------------------
+ *  1. グレースケール化
+ *  2. Otsuの2値化で自動的に閾値を決定
+ *  3. 2値化した前景/背景それぞれで連結成分（Connected Components）を
+ *     幅優先探索(BFS)で抽出。画像の枠に接していない最大の成分を
+ *     「名刺」の候補とする。
+ *  4. その成分に含まれる画素のうち、(x+y)の最小/最大、(x-y)の最小/最大を
+ *     取る点を、それぞれ左上・右下・右上・左下の角の推定値とする。
+ *
+ * 射影変換（共通、依存ライブラリなしで自前実装）
+ * ------------------------------------------------------------
+ *  検出した4点、または手動補正後の4点から射影変換(ホモグラフィ)を
+ *  直接線形代数(DLT: Direct Linear Transform)で求め、出力側から
+ *  入力側への逆写像でバイリニア補間しながら描画する
+ *  （cv.getPerspectiveTransform + cv.warpPerspective と同じ処理を
+ *  自前実装したもの。メインスレッド側はOpenCV.js自体に依存しない）。
+ * ============================================================
+ */
+
+// ==========================================================
+// 定数
+// ==========================================================
+const MAX_WORKING_SIZE = 1200;       // 処理用に縮小する最大辺(px)
+const MIN_COMPONENT_AREA_RATIO = 0.10; // 画像全体の何%以上の面積を持つ成分だけを候補にするか
+// 以下2つは「画面上での見た目のpx数」。キャンバス内部解像度がスマホ画面より
+// 大きい場合、CSSで縮小表示されるため、内部解像度に対する固定値だと
+// 画面上では小さくなりすぎてタップしづらくなる。そのため常に
+// getDisplayScale() で画面px→キャンバス内部px に変換してから使う。
+const HANDLE_RADIUS_SCREEN_PX = 14;  // ハンドル(赤丸)の見た目の半径(画面上のpx)
+const HIT_RADIUS_SCREEN_PX = 26;     // タップ/ドラッグの当たり判定半径(画面上のpx、指での操作を考慮しハンドルより大きくする)
+const LOUPE_RADIUS_SCREEN_PX = 55;   // ドラッグ中に表示する拡大鏡(ルーペ)の半径(画面上のpx)
+const LOUPE_OFFSET_SCREEN_PX = 90;   // ルーペを指の位置からどれだけ離すか(画面上のpx)
+const LOUPE_ZOOM = 2.5;              // ルーペの拡大倍率
+
+// ==========================================================
+// 状態
+// ==========================================================
+let baseCanvas = document.createElement("canvas"); // 縮小済みの元画像を保持する非表示キャンバス
+let corners = null;       // [{x,y} tl, tr, br, bl] 検出/手動補正後の四隅（baseCanvas座標系）
+let draggingIndex = -1;
+
+const sourceCanvas = document.getElementById("sourceCanvas");
+const outputCanvas = document.getElementById("outputCanvas");
+const statusEl = document.getElementById("status");
+const fileInput = document.getElementById("fileInput");
+const detectBtn = document.getElementById("detectBtn");
+const warpBtn = document.getElementById("warpBtn");
+const downloadBtn = document.getElementById("downloadBtn");
+
+const liveCameraBtn = document.getElementById("liveCameraBtn");
+const cameraOverlay = document.getElementById("cameraOverlay");
+const cameraVideo = document.getElementById("cameraVideo");
+const guideBox = document.getElementById("guideBox");
+const captureBtn = document.getElementById("captureBtn");
+const cancelCameraBtn = document.getElementById("cancelCameraBtn");
+
+function setStatus(msg) {
+  statusEl.textContent = msg;
+}
+
+// 画像ソース(Image要素 / video要素のいずれも可)を、処理用に縮小して
+// baseCanvas / sourceCanvas にセットする共通処理。
+// ファイル選択・ライブカメラ撮影の両方から呼ばれる。
+function setupBaseCanvasFromSource(srcEl, nativeWidth, nativeHeight) {
+  const scale = Math.min(1, MAX_WORKING_SIZE / Math.max(nativeWidth, nativeHeight));
+  const w = Math.round(nativeWidth * scale);
+  const h = Math.round(nativeHeight * scale);
+
+  baseCanvas.width = w;
+  baseCanvas.height = h;
+  baseCanvas.getContext("2d").drawImage(srcEl, 0, 0, w, h);
+
+  sourceCanvas.width = w;
+  sourceCanvas.height = h;
+  outputCanvas.width = 0;
+  outputCanvas.height = 0;
+
+  return { w, h, scale };
+}
+
+// ==========================================================
+// ① 画像の読み込み（ファイル選択 / スマホのカメラ撮影）
+// input[type=file] に capture="environment" を付けているため、
+// iPhone Safariでは自動的にリアカメラでの撮影UIが起動する。
+// ==========================================================
+fileInput.addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  const img = new Image();
+  img.onload = () => {
+    // 長辺が MAX_WORKING_SIZE を超える場合は縮小する
+    // （OCRは後段で行うため、角検出の速度と精度のバランスを優先）
+    const { w, h } = setupBaseCanvasFromSource(img, img.width, img.height);
+
+    corners = null;
+    drawBase();
+
+    detectBtn.disabled = false;
+    warpBtn.disabled = true;
+    downloadBtn.disabled = true;
+    setStatus(`画像を読み込みました（${w}×${h}px に縮小して処理します）。自動検出を実行します…`);
+
+    // 画像読み込み完了後、①自動検出を自動的に実行する
+    runAutoDetect();
+  };
+  img.onerror = () => setStatus("エラー: 画像の読み込みに失敗しました。");
+  img.src = URL.createObjectURL(file);
+});
+
+// ==========================================================
+// ①' ライブカメラ撮影(名刺枠ガイド付き)
+// ------------------------------------------------------------
+// GASのHtmlService(iframeサンドボックス)ではgetUserMediaが実機検証で
+// ブロックされることを確認済みのため、この機能はスタンドアロンHTML
+// (HTTPS配信、serve_https.py経由)でのみ動作する。
+//
+// ガイド枠は名刺の標準サイズ(91mm×55mm、比率約1.65:1)に合わせた
+// 固定アスペクト比の矩形。ユーザーが実物の名刺をこの枠に合わせて
+// 撮影ボタンを押すと、その枠の位置(native動画座標→baseCanvas座標に
+// 変換)をそのまま四隅の初期値として使う。これにより、輪郭検出の
+// 曖昧さに頼らず「ユーザー自身が合わせた位置」を直接の根拠にできる。
+// 実際の紙の角とガイド枠がわずかにズレている場合は、従来通り
+// 赤い点をドラッグして微調整する。
+// ==========================================================
+const CARD_ASPECT_RATIO = 91 / 55; // 名刺の標準サイズ(横91mm×縦55mm)
+const GUIDE_FILL_RATIO = 0.88;     // 表示領域に対するガイド枠の占有率
+
+let cameraStream = null;
+
+// object-fit:contain 相当のマッピング(native解像度→表示領域内のスケール・オフセット)
+function computeContainMapping(nativeW, nativeH, boxW, boxH) {
+  const scale = Math.min(boxW / nativeW, boxH / nativeH);
+  const dispW = nativeW * scale, dispH = nativeH * scale;
+  const offsetX = (boxW - dispW) / 2, offsetY = (boxH - dispH) / 2;
+  return { scale, offsetX, offsetY, dispW, dispH };
+}
+
+function updateGuideBoxLayout() {
+  const nativeW = cameraVideo.videoWidth, nativeH = cameraVideo.videoHeight;
+  if (!nativeW || !nativeH) return;
+
+  const wrapRect = cameraVideo.parentElement.getBoundingClientRect();
+  const map = computeContainMapping(nativeW, nativeH, wrapRect.width, wrapRect.height);
+
+  let guideW = map.dispW * GUIDE_FILL_RATIO;
+  let guideH = guideW / CARD_ASPECT_RATIO;
+  if (guideH > map.dispH * GUIDE_FILL_RATIO) {
+    guideH = map.dispH * GUIDE_FILL_RATIO;
+    guideW = guideH * CARD_ASPECT_RATIO;
+  }
+  const guideLeft = map.offsetX + (map.dispW - guideW) / 2;
+  const guideTop = map.offsetY + (map.dispH - guideH) / 2;
+
+  guideBox.style.left = `${guideLeft}px`;
+  guideBox.style.top = `${guideTop}px`;
+  guideBox.style.width = `${guideW}px`;
+  guideBox.style.height = `${guideH}px`;
+
+  // 表示座標(guideLeft, guideTop, guideW, guideH) → native動画px座標へ逆変換し、
+  // 撮影時にそのまま使えるよう保持しておく
+  const toNative = (x, y) => ({ x: (x - map.offsetX) / map.scale, y: (y - map.offsetY) / map.scale });
+  guideBox._nativeCorners = [
+    toNative(guideLeft, guideTop),
+    toNative(guideLeft + guideW, guideTop),
+    toNative(guideLeft + guideW, guideTop + guideH),
+    toNative(guideLeft, guideTop + guideH),
+  ];
+}
+
+async function startCamera() {
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false,
+    });
+  } catch (err) {
+    alert(
+      "カメラを起動できませんでした: " + err.name + " - " + err.message +
+      "\n(HTTPS配信でアクセスしているか確認してください。HTTP接続ではブラウザの仕様によりカメラは使用できません。)"
+    );
+    return;
+  }
+  cameraVideo.srcObject = cameraStream;
+  cameraOverlay.style.display = "flex";
+  cameraVideo.onloadedmetadata = () => updateGuideBoxLayout();
+}
+
+function stopCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((t) => t.stop());
+    cameraStream = null;
+  }
+  cameraOverlay.style.display = "none";
+}
+
+window.addEventListener("resize", () => {
+  if (cameraOverlay.style.display !== "none") updateGuideBoxLayout();
+});
+
+liveCameraBtn.addEventListener("click", startCamera);
+cancelCameraBtn.addEventListener("click", stopCamera);
+
+captureBtn.addEventListener("click", () => {
+  const nativeW = cameraVideo.videoWidth, nativeH = cameraVideo.videoHeight;
+  const nativeCorners = guideBox._nativeCorners;
+  if (!nativeCorners) return;
+
+  const { w, h, scale } = setupBaseCanvasFromSource(cameraVideo, nativeW, nativeH);
+  corners = nativeCorners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+
+  drawBase();
+  detectBtn.disabled = false;
+  warpBtn.disabled = false;
+  downloadBtn.disabled = true;
+  setStatus(
+    `撮影しました（${w}×${h}px）。ガイド枠の位置を四隅の初期値にしています。` +
+    "名刺の実際の角とズレている場合は、赤い点をドラッグして微調整してから「②スキャン実行」を押してください。" +
+    "（「①自動検出」を押せば、自動検出結果で上書きすることもできます）"
+  );
+
+  stopCamera();
+});
+
+// ==========================================================
+// ② 自動角検出
+// ------------------------------------------------------------
+// OpenCV.js(メインスレッド版・Web Worker版とも)は、この環境では
+// 実用にならないと判断し撤去した(経緯は上部コメント参照)。
+// 依存ライブラリなしの3方式を優先順位付きで試す:
+//   1. ライン(Hough変換)ベース … 低コントラスト境界にも比較的強い(第一候補)
+//   2. エッジベース(Canny相当・連結成分法) … 複雑な背景に強い
+//   3. 明るさベース(Otsu二値化のみ) … 最終フォールバック
+// 加えて、検出結果が画像全体に近すぎる場合(=背景と名刺の区別に
+// 失敗している可能性が高い)は「検出失敗」とみなし、手動補正に回す
+// 妥当性チェックを追加した。
+// ==========================================================
+const MAX_PLAUSIBLE_AREA_RATIO = 0.92; // 外接矩形の面積がこの比率を超えたら「画像全体を誤検出」とみなす
+const MIN_PLAUSIBLE_AREA_RATIO = 0.05; // 外接矩形の面積がこの比率未満なら「小さすぎる誤検出」とみなす
+
+// 4点(順序付き)が凸かつ自己交差していない、正常な四角形かどうかを判定する。
+// 直線の交点が画像範囲外に大きく外れた場合、個別にクランプする過程で
+// 「蝶ネクタイ状」に自己交差した四角形が生成されることが実機テストで見つかった。
+// 隣接する3点で作る辺ベクトルの外積の符号がすべて一致すれば凸(=自己交差なし)。
+function isConvexQuad(corners) {
+  let sign = 0;
+  for (let i = 0; i < corners.length; i++) {
+    const p0 = corners[i];
+    const p1 = corners[(i + 1) % corners.length];
+    const p2 = corners[(i + 2) % corners.length];
+    const v1x = p1.x - p0.x, v1y = p1.y - p0.y;
+    const v2x = p2.x - p1.x, v2y = p2.y - p1.y;
+    const cross = v1x * v2y - v1y * v2x;
+    if (Math.abs(cross) < 1e-6) continue; // ほぼ一直線上の場合はスキップ
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (s !== sign) return false;
+  }
+  return true;
+}
+
+function isPlausibleQuad(quad, width, height) {
+  const xs = quad.map((p) => p.x);
+  const ys = quad.map((p) => p.y);
+  const bboxW = Math.max(...xs) - Math.min(...xs);
+  const bboxH = Math.max(...ys) - Math.min(...ys);
+  const ratio = (bboxW * bboxH) / (width * height);
+  if (ratio > MAX_PLAUSIBLE_AREA_RATIO || ratio < MIN_PLAUSIBLE_AREA_RATIO) return false;
+  if (!isConvexQuad(quad)) return false;
+  return true;
+}
+
+function runAutoDetect() {
+  try {
+    let detected = detectCardCornersHough(baseCanvas);
+    let mode = "直線検出(Hough変換)";
+    const houghDebugSnapshot = lastHoughDebugInfo;
+    let houghFailed = false;
+    if (detected && !isPlausibleQuad(detected, baseCanvas.width, baseCanvas.height)) {
+      detected = null;
+    }
+    if (!detected) houghFailed = true;
+
+    if (!detected) {
+      detected = detectCardCornersEdgeBased(baseCanvas);
+      mode = "エッジベース";
+      if (detected && !isPlausibleQuad(detected, baseCanvas.width, baseCanvas.height)) {
+        detected = null;
+      }
+    }
+
+    if (!detected) {
+      detected = detectCardCornersFallback(baseCanvas);
+      mode = "明るさベース(簡易)";
+      if (detected && !isPlausibleQuad(detected, baseCanvas.width, baseCanvas.height)) {
+        // 画像全体に近い範囲が返ってきた場合は誤検出とみなす
+        detected = null;
+      }
+    }
+
+    const debugSuffix = houghFailed ? `\n[診断] Hough: ${houghDebugSnapshot}` : "";
+
+    if (detected) {
+      corners = detected; // 既に tl, tr, br, bl の順
+      setStatus(`（${mode}検出）自動検出に成功しました。赤い点の位置がずれている場合はドラッグして補正してください。${debugSuffix}`);
+    } else {
+      // 検出失敗時は画像全体に少し余白を持たせた四隅を初期値にする（手動補正の起点）
+      const margin = 0.05;
+      const w = baseCanvas.width, h = baseCanvas.height;
+      corners = [
+        { x: w * margin, y: h * margin },
+        { x: w * (1 - margin), y: h * margin },
+        { x: w * (1 - margin), y: h * (1 - margin) },
+        { x: w * margin, y: h * (1 - margin) },
+      ];
+      setStatus(`自動検出できませんでした（背景と名刺の明暗差が小さい可能性があります）。赤い点をドラッグして名刺の四隅に合わせてください。${debugSuffix}`);
+    }
+    drawBase();
+    warpBtn.disabled = false;
+  } catch (err) {
+    console.error(err);
+    setStatus("エラー: 角検出処理中に例外が発生しました。詳細はコンソールを確認してください。（" + err.message + "）");
+  } finally {
+    detectBtn.disabled = false;
+  }
+}
+
+detectBtn.addEventListener("click", runAutoDetect);
+
+function toGrayscale(imageData) {
+  const { data, width, height } = imageData;
+  const gray = new Uint8ClampedArray(width * height);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    // ITU-R BT.601 に基づく輝度（一般的なグレースケール変換式）
+    gray[p] = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) | 0;
+  }
+  return gray;
+}
+
+// Otsuの2値化: ヒストグラムのクラス間分散を最大化する閾値を自動で求める
+function computeOtsuThreshold(gray) {
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+  const total = gray.length;
+
+  let sumAll = 0;
+  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+
+  let sumB = 0, wB = 0, maxVar = -1, threshold = 127;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sumAll - sumB) / wF;
+    const varBetween = wB * wF * (mB - mF) * (mB - mF);
+    if (varBetween > maxVar) {
+      maxVar = varBetween;
+      threshold = t;
+    }
+  }
+  return threshold;
+}
+
+// 2値マスクに対して連結成分(4近傍)をBFSで抽出し、各成分の面積・外接矩形・
+// 四隅の推定点(x+y, x-yの極値)を返す
+function labelComponents(mask, width, height) {
+  const n = width * height;
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const components = [];
+
+  for (let start = 0; start < n; start++) {
+    if (!mask[start] || visited[start]) continue;
+
+    let qHead = 0, qTail = 0;
+    queue[qTail++] = start;
+    visited[start] = 1;
+
+    let area = 0;
+    let touchesBorder = false;
+    let sumMinVal = Infinity, sumMinPt = null;
+    let sumMaxVal = -Infinity, sumMaxPt = null;
+    let diffMinVal = Infinity, diffMinPt = null;
+    let diffMaxVal = -Infinity, diffMaxPt = null;
+
+    while (qHead < qTail) {
+      const idx = queue[qHead++];
+      const x = idx % width;
+      const y = (idx / width) | 0;
+      area++;
+
+      if (x === 0 || y === 0 || x === width - 1 || y === height - 1) touchesBorder = true;
+
+      const s = x + y, d = x - y;
+      if (s < sumMinVal) { sumMinVal = s; sumMinPt = { x, y }; }
+      if (s > sumMaxVal) { sumMaxVal = s; sumMaxPt = { x, y }; }
+      if (d < diffMinVal) { diffMinVal = d; diffMinPt = { x, y }; }
+      if (d > diffMaxVal) { diffMaxVal = d; diffMaxPt = { x, y }; }
+
+      if (x > 0) { const j = idx - 1; if (mask[j] && !visited[j]) { visited[j] = 1; queue[qTail++] = j; } }
+      if (x < width - 1) { const j = idx + 1; if (mask[j] && !visited[j]) { visited[j] = 1; queue[qTail++] = j; } }
+      if (y > 0) { const j = idx - width; if (mask[j] && !visited[j]) { visited[j] = 1; queue[qTail++] = j; } }
+      if (y < height - 1) { const j = idx + width; if (mask[j] && !visited[j]) { visited[j] = 1; queue[qTail++] = j; } }
+    }
+
+    // tl: x+y最小(左上), br: x+y最大(右下), tr: x-y最大(右上), bl: x-y最小(左下)
+    components.push({ area, touchesBorder, tl: sumMinPt, br: sumMaxPt, tr: diffMaxPt, bl: diffMinPt });
+  }
+
+  return components;
+}
+
+function pickCardComponent(components, minArea) {
+  const candidates = components.filter((c) => c.area >= minArea);
+  if (candidates.length === 0) return null;
+  const nonBorder = candidates.filter((c) => !c.touchesBorder);
+  const pool = nonBorder.length > 0 ? nonBorder : candidates;
+  pool.sort((a, b) => b.area - a.area);
+  return pool[0];
+}
+
+// ============================================================
+// エッジベース検出（メイン）: Canny相当を純粋なJavaScriptで再実装
+// ------------------------------------------------------------
+// OpenCVの「Canny→dilate→findContours」と同じ発想を、WASMなしで
+// 実現する。エッジ(局所的な濃淡変化)で画像を区切り、エッジに囲まれた
+// 「非エッジ領域」を連結成分として抽出することで、輪郭で囲まれた
+// 領域を見つける(cv.findContoursの代替)。
+// 明るさの絶対値ではなく局所的な変化を見るため、背景が複雑な場合や
+// 名刺と背景の明暗差が小さい場合でも、簡易版(Otsuの2値化)より
+// 検出できる可能性が高い。
+// ============================================================
+
+// ガウシアンブラー(5x5, シグマ≈1) ノイズ低減
+function gaussianBlur5x5(gray, width, height) {
+  const kernel = [1, 4, 6, 4, 1, 4, 16, 24, 16, 4, 6, 24, 36, 24, 6, 4, 16, 24, 16, 4, 1, 4, 6, 4, 1];
+  const kernelSum = 256;
+  const out = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0, k = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const yy = Math.min(height - 1, Math.max(0, y + dy));
+        for (let dx = -2; dx <= 2; dx++) {
+          const xx = Math.min(width - 1, Math.max(0, x + dx));
+          sum += gray[yy * width + xx] * kernel[k++];
+        }
+      }
+      out[y * width + x] = sum / kernelSum;
+    }
+  }
+  return out;
+}
+
+// Sobelフィルタで勾配(gx, gy)と勾配強度(mag)を求める
+function sobelGradients(blurred, width, height) {
+  const gx = new Float32Array(width * height);
+  const gy = new Float32Array(width * height);
+  const mag = new Float32Array(width * height);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const a = blurred[i - width - 1], b = blurred[i - width], c = blurred[i - width + 1];
+      const d = blurred[i - 1], f = blurred[i + 1];
+      const g = blurred[i + width - 1], h = blurred[i + width], k = blurred[i + width + 1];
+      const sx = (c + 2 * f + k) - (a + 2 * d + g);
+      const sy = (g + 2 * h + k) - (a + 2 * b + c);
+      gx[i] = sx;
+      gy[i] = sy;
+      mag[i] = Math.sqrt(sx * sx + sy * sy);
+    }
+  }
+  return { gx, gy, mag };
+}
+
+// 非最大抑制(Non-Maximum Suppression): 勾配方向に沿って局所最大の画素だけを残し、
+// エッジを1px幅程度の細い線にする(Cannyの標準的な手順)
+function nonMaxSuppression(mag, gx, gy, width, height) {
+  const out = new Float32Array(width * height);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const m = mag[i];
+      if (m === 0) continue;
+      const angle = Math.atan2(gy[i], gx[i]);
+      const deg = ((angle * 180) / Math.PI + 180) % 180; // 0..180度に正規化
+      let dx1, dy1, dx2, dy2;
+      if (deg < 22.5 || deg >= 157.5) { dx1 = 1; dy1 = 0; dx2 = -1; dy2 = 0; }
+      else if (deg < 67.5) { dx1 = 1; dy1 = -1; dx2 = -1; dy2 = 1; }
+      else if (deg < 112.5) { dx1 = 0; dy1 = 1; dx2 = 0; dy2 = -1; }
+      else { dx1 = -1; dy1 = -1; dx2 = 1; dy2 = 1; }
+      const m1 = mag[(y + dy1) * width + (x + dx1)];
+      const m2 = mag[(y + dy2) * width + (x + dx2)];
+      if (m >= m1 && m >= m2) out[i] = m;
+    }
+  }
+  return out;
+}
+
+// 勾配強度のヒストグラムにOtsuの手法を適用し、自動的にエッジ/非エッジの閾値を決める
+function computeEdgeMask(nms, width, height) {
+  let maxMag = 0;
+  for (let i = 0; i < nms.length; i++) if (nms[i] > maxMag) maxMag = nms[i];
+  const mask = new Uint8Array(width * height);
+  if (maxMag === 0) return mask;
+
+  const quant = new Uint8ClampedArray(width * height);
+  const scale = 255 / maxMag;
+  for (let i = 0; i < nms.length; i++) quant[i] = nms[i] * scale;
+
+  const threshold = computeOtsuThreshold(quant);
+  for (let i = 0; i < quant.length; i++) mask[i] = quant[i] > threshold ? 1 : 0;
+  return mask;
+}
+
+// 二値マスクの膨張(dilate)。エッジの小さな途切れをつなぎ、輪郭を閉じた輪にする
+function dilateMask(mask, width, height, iterations) {
+  let current = mask;
+  for (let iter = 0; iter < iterations; iter++) {
+    const next = new Uint8Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        if (current[i]) { next[i] = 1; continue; }
+        let found = 0;
+        for (let dy = -1; dy <= 1 && !found; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= width) continue;
+            if (current[yy * width + xx]) { found = 1; break; }
+          }
+        }
+        next[i] = found;
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+function detectCardCornersEdgeBased(canvasEl) {
+  const width = canvasEl.width, height = canvasEl.height;
+  const ctx = canvasEl.getContext("2d");
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const gray = toGrayscale(imageData);
+
+  const blurred = gaussianBlur5x5(gray, width, height);
+  const { gx, gy, mag } = sobelGradients(blurred, width, height);
+  const nms = nonMaxSuppression(mag, gx, gy, width, height);
+  const edgeMask = computeEdgeMask(nms, width, height);
+  const dilated = dilateMask(edgeMask, width, height, 2);
+
+  // エッジで区切られた「非エッジ領域」を連結成分として抽出する
+  // (cv.findContoursが輪郭で囲まれた領域を見つけるのと同じ発想)
+  const nonEdgeMask = new Uint8Array(width * height);
+  for (let i = 0; i < dilated.length; i++) nonEdgeMask[i] = dilated[i] ? 0 : 1;
+
+  const minArea = width * height * MIN_COMPONENT_AREA_RATIO;
+  const best = pickCardComponent(labelComponents(nonEdgeMask, width, height), minArea);
+  if (!best) return null;
+  return [best.tl, best.tr, best.br, best.bl];
+}
+
+// 依存ライブラリなしの簡易検出(明るさのみ、エッジベース検出が失敗した場合のフォールバック)
+function detectCardCornersFallback(canvasEl) {
+  const width = canvasEl.width, height = canvasEl.height;
+  const ctx = canvasEl.getContext("2d");
+  const imageData = ctx.getImageData(0, 0, width, height);
+
+  const gray = toGrayscale(imageData);
+  const threshold = computeOtsuThreshold(gray);
+
+  const maskAbove = new Uint8Array(width * height); // 明るい側を前景とみなす場合
+  const maskBelow = new Uint8Array(width * height); // 暗い側を前景とみなす場合
+  for (let i = 0; i < gray.length; i++) {
+    if (gray[i] > threshold) maskAbove[i] = 1;
+    else maskBelow[i] = 1;
+  }
+
+  const minArea = width * height * MIN_COMPONENT_AREA_RATIO;
+  const bestAbove = pickCardComponent(labelComponents(maskAbove, width, height), minArea);
+  const bestBelow = pickCardComponent(labelComponents(maskBelow, width, height), minArea);
+
+  let best = null;
+  if (bestAbove && bestBelow) best = bestAbove.area >= bestBelow.area ? bestAbove : bestBelow;
+  else best = bestAbove || bestBelow;
+
+  if (!best) return null;
+  return [best.tl, best.tr, best.br, best.bl];
+}
+
+// ============================================================
+// ライン(Hough変換)ベース検出: 低コントラスト対応の追加アルゴリズム
+// ------------------------------------------------------------
+// 背景: 実写真で検証した結果、名刺と背景の明暗差が十分小さい場合
+// (例: 白い名刺+薄いグレーの机)、境界の勾配強度は「1画素単位では」
+// 背景ノイズの分布に埋もれてしまい、どんな単一/二段階の閾値を
+// 選んでも画素単位のエッジ検出では原理的に分離できないことが分かった。
+// 一方、境界に沿って勾配強度を「線状に積算」すると、ノイズは方向が
+// ランダムなため打ち消し合い、真の境界だけが一貫して積み上がるため、
+// はっきりと分離できることも確認した。Hough変換はまさにこの
+// 「線に沿った積算(投票)」を行う手法であり、この種の低コントラスト
+// 境界に対して連結成分法より原理的に有利。
+//
+// アルゴリズム:
+//  1. 既存のグレースケール化→ガウシアンブラー→Sobel勾配計算を流用。
+//  2. 各画素の勾配方向(=エッジの法線方向)をそのままHough空間のθとして使う。
+//     これにより通常のHough変換のようにθを全走査(0〜180度)する必要がなく、
+//     画素ごとに1回の投票で済む(計算量を大幅に削減)。
+//  3. (θ, ρ)投票空間に勾配強度を重みとして積算する。
+//  4. 投票空間から強いピーク(直線候補)を非最大抑制しながり複数個取り出す。
+//  5. 最有力候補の角度を基準に「ほぼ平行な2本」×2組(互いにほぼ直交)を探し、
+//     4本の直線の交点から四隅を求める。
+// ============================================================
+
+const HOUGH_THETA_BINS = 180;         // θの分解能(1度刻み)
+const HOUGH_RHO_STEP = 2;             // ρの分解能(px)
+const HOUGH_VOTE_FLOOR_RATIO = 0.03;  // 勾配強度の最大値に対する下限比率(完全に平坦な領域のみ除外)
+const HOUGH_MAX_PEAKS = 40;           // 抽出する直線候補の最大数
+const HOUGH_ANGLE_TOL_DEG = 20;       // 「ほぼ平行」「ほぼ直交」とみなす角度許容誤差(度)
+const HOUGH_MIN_RHO_SEPARATION_RATIO = 0.04; // 対辺とみなすための最小距離(画像対角線に対する比率)
+
+// 0〜180度の周期性を考慮した角度差(度)
+function angularDiffDeg(a, b) {
+  const d = Math.abs(a - b) % 180;
+  return Math.min(d, 180 - d);
+}
+
+function buildHoughAccumulator(mag, gx, gy, width, height) {
+  let maxMag = 0;
+  for (let i = 0; i < mag.length; i++) if (mag[i] > maxMag) maxMag = mag[i];
+  if (maxMag === 0) return null;
+  const floor = maxMag * HOUGH_VOTE_FLOOR_RATIO;
+
+  const diag = Math.sqrt(width * width + height * height);
+  const rhoOffset = diag;
+  const numRhoBins = Math.ceil((2 * diag) / HOUGH_RHO_STEP) + 1;
+  const numThetaBins = HOUGH_THETA_BINS;
+
+  const cosTable = new Float64Array(numThetaBins);
+  const sinTable = new Float64Array(numThetaBins);
+  for (let t = 0; t < numThetaBins; t++) {
+    const rad = (t * Math.PI) / numThetaBins;
+    cosTable[t] = Math.cos(rad);
+    sinTable[t] = Math.sin(rad);
+  }
+
+  const accumulator = new Float64Array(numThetaBins * numRhoBins);
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const m = mag[i];
+      if (m <= floor) continue;
+
+      let angle = Math.atan2(gy[i], gx[i]); // -PI..PI
+      if (angle < 0) angle += Math.PI;      // 0..PI に正規化(直線は180度周期のため符号は無視してよい)
+      const t = Math.round((angle / Math.PI) * numThetaBins) % numThetaBins;
+      const rho = x * cosTable[t] + y * sinTable[t];
+      const rhoIdx = Math.round((rho + rhoOffset) / HOUGH_RHO_STEP);
+      if (rhoIdx < 0 || rhoIdx >= numRhoBins) continue;
+
+      accumulator[t * numRhoBins + rhoIdx] += m;
+    }
+  }
+
+  return { accumulator, numThetaBins, numRhoBins, rhoOffset, diag };
+}
+
+// 投票空間から強いピーク(直線候補)を非最大抑制しながら複数個取り出す
+function findHoughPeaks(houghData) {
+  const { accumulator, numThetaBins, numRhoBins, rhoOffset, diag } = houghData;
+  const acc = accumulator.slice(); // 破壊的に使うためコピー
+  const thetaSuppressWindow = Math.max(2, Math.round(numThetaBins * (HOUGH_ANGLE_TOL_DEG / 180) * 0.5));
+  const rhoSuppressWindow = Math.max(2, Math.round((diag * HOUGH_MIN_RHO_SEPARATION_RATIO) / HOUGH_RHO_STEP));
+
+  const peaks = [];
+  for (let p = 0; p < HOUGH_MAX_PEAKS; p++) {
+    let bestVal = 0, bestT = -1, bestR = -1;
+    for (let t = 0; t < numThetaBins; t++) {
+      const base = t * numRhoBins;
+      for (let r = 0; r < numRhoBins; r++) {
+        const v = acc[base + r];
+        if (v > bestVal) { bestVal = v; bestT = t; bestR = r; }
+      }
+    }
+    if (bestT === -1) break;
+
+    const angleDeg = (bestT * 180) / numThetaBins;
+    const rho = bestR * HOUGH_RHO_STEP - rhoOffset;
+    peaks.push({ angleDeg, rho, value: bestVal });
+
+    // 周辺(θの周期境界も考慮)を抑制し、同一直線の重複検出を防ぐ
+    for (let dt = -thetaSuppressWindow; dt <= thetaSuppressWindow; dt++) {
+      const tt = ((bestT + dt) % numThetaBins + numThetaBins) % numThetaBins;
+      const base = tt * numRhoBins;
+      for (let dr = -rhoSuppressWindow; dr <= rhoSuppressWindow; dr++) {
+        const rr = bestR + dr;
+        if (rr < 0 || rr >= numRhoBins) continue;
+        acc[base + rr] = 0;
+      }
+    }
+  }
+  return peaks;
+}
+
+// 2直線(θ,ρ)の交点を求める (x*cosθ+y*sinθ=ρ の連立方程式を解く)
+function intersectLines(l1, l2) {
+  const t1 = (l1.angleDeg * Math.PI) / 180;
+  const t2 = (l2.angleDeg * Math.PI) / 180;
+  const cos1 = Math.cos(t1), sin1 = Math.sin(t1);
+  const cos2 = Math.cos(t2), sin2 = Math.sin(t2);
+  const det = cos1 * sin2 - cos2 * sin1;
+  if (Math.abs(det) < 1e-6) return null; // ほぼ平行で交点が求まらない
+  const x = (l1.rho * sin2 - l2.rho * sin1) / det;
+  const y = (cos1 * l2.rho - cos2 * l1.rho) / det;
+  return { x, y };
+}
+
+// 4点を tl, tr, br, bl の順に並べ替える(重心からの相対位置による)
+function orderQuadCorners(pts) {
+  const cx = pts.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / 4;
+  const withAngle = pts.map((p) => ({ p, a: Math.atan2(p.y - cy, p.x - cx) }));
+  // 左上(-135度付近)を起点に時計回りに並べるため、-135度を基準に角度をシフトしてソート
+  withAngle.sort((a, b) => {
+    const norm = (a) => ((a - (-Math.PI * 0.75) + Math.PI * 2) % (Math.PI * 2));
+    return norm(a.a) - norm(b.a);
+  });
+  return withAngle.map((w) => w.p);
+}
+
+function clampPoint(p, width, height) {
+  return { x: Math.max(0, Math.min(width - 1, p.x)), y: Math.max(0, Math.min(height - 1, p.y)) };
+}
+
+// 4点(順序付き)の面積をシューレース公式で求める
+function quadArea(corners) {
+  let area = 0;
+  for (let i = 0; i < 4; i++) {
+    const p1 = corners[i], p2 = corners[(i + 1) % 4];
+    area += p1.x * p2.y - p2.x * p1.y;
+  }
+  return Math.abs(area) / 2;
+}
+
+// 直線候補群から、互いにほぼ直交する2組の平行線ペアを探し、四隅の候補を作る
+// ------------------------------------------------------------
+// 注意: 名刺デザインによっては、社名バーなど内部の要素が外周の紙端よりも
+// 完璧な直線かつ高コントラストで、Hough投票で外周より強く出ることがある
+// (実写真での検証で確認)。投票が最強のペアだけを採用すると、内部の帯を
+// 「名刺の外周」と誤認してしまう。そこで、上位数本ずつの組み合わせを
+// 幅広く試し、最終的には「投票が強い」ではなく「妥当な範囲で面積が最大」
+// の候補を優先する(名刺の外周は、内部のどの要素よりも必ず大きいはずという
+// 前提に基づく)。
+// ------------------------------------------------------------
+const HOUGH_FAMILY_TOP_K = 6; // 各ファミリーで組み合わせを試す上位本数
+
+function buildQuadCandidatesFromPeaks(peaks, width, height) {
+  const candidates = [];
+  const refCount = Math.min(peaks.length, 12);
+  const diag = Math.sqrt(width * width + height * height);
+  const minRhoSep = diag * HOUGH_MIN_RHO_SEPARATION_RATIO * 2;
+
+  const buildPairs = (family) => {
+    const sorted = [...family].sort((a, b) => b.value - a.value).slice(0, HOUGH_FAMILY_TOP_K);
+    const pairs = [];
+    for (let i = 0; i < sorted.length; i++) {
+      for (let j = i + 1; j < sorted.length; j++) {
+        if (Math.abs(sorted[i].rho - sorted[j].rho) >= minRhoSep) {
+          pairs.push([sorted[i], sorted[j]]);
+        }
+      }
+    }
+    return pairs;
+  };
+
+  for (let refIdx = 0; refIdx < refCount; refIdx++) {
+    const refAngle = peaks[refIdx].angleDeg;
+    const familyA = peaks.filter((p) => angularDiffDeg(p.angleDeg, refAngle) <= HOUGH_ANGLE_TOL_DEG);
+    const perpAngle = (refAngle + 90) % 180;
+    const familyB = peaks.filter((p) => angularDiffDeg(p.angleDeg, perpAngle) <= HOUGH_ANGLE_TOL_DEG);
+
+    if (familyA.length < 2 || familyB.length < 2) continue;
+
+    const pairsA = buildPairs(familyA);
+    const pairsB = buildPairs(familyB);
+
+    for (const pairA of pairsA) {
+      for (const pairB of pairsB) {
+        const rawCorners = [];
+        let ok = true;
+        for (const la of pairA) {
+          for (const lb of pairB) {
+            const pt = intersectLines(la, lb);
+            if (!pt) { ok = false; break; }
+            rawCorners.push(pt);
+          }
+          if (!ok) break;
+        }
+        if (!ok || rawCorners.length !== 4) continue;
+
+        const ordered = orderQuadCorners(rawCorners).map((p) => clampPoint(p, width, height));
+        const score = pairA[0].value + pairA[1].value + pairB[0].value + pairB[1].value;
+        candidates.push({ corners: ordered, score, area: quadArea(ordered) });
+      }
+    }
+  }
+
+  return candidates;
+}
+
+// 投票が最強の候補を基準に、それを包含し、かつスコアが同程度に強い(=ノイズではなく
+// 実在するもう一つの直線らしい)より大きな候補があれば、そちらへ「格上げ」していく
+// 案も検証したが、必要な閾値の範囲が実測データ間で0.29〜0.31と極めて狭く、
+// 汎用的な閾値として採用するのは過学習であり不誠実と判断し、不採用とした。
+//
+// 代わりに、実写真で彩度(HSVのS)を実測して分かった、より原理的な判別法を採用する:
+//   紺色バーなど名刺内部の印刷要素: 彩度 約0.34〜0.35 (実測値)
+//   白い紙(名刺本体):               彩度 約0.06〜0.07 (実測値)
+//   机(明るい/暗い背景いずれも):     彩度 約0.01〜0.10 (実測値)
+// つまり「名刺の外周(紙とデスクの物理的な境界)」は常に低彩度どうしの境界だが、
+// 「名刺内部の色付き印刷要素の境界」は片側が明確に高彩度になる。この差は3倍以上
+// あり、安定して分離できる。そこで、各直線候補について進行方向に沿った両側の
+// 彩度を実測し、どちらか一方が閾値を超える場合は「紙の外周ではなく印刷要素の
+// 境界である可能性が高い」として、候補から除外する。
+// ------------------------------------------------------------
+// さらに、色フィルタ後も「名刺内部のロゴ枠(JMA/JABマークなど)」のような
+// 小さいが高コントラストな要素が最強スコアを取ってしまうケースが実写真で
+// 見つかった。これに対しては、後述の「内部テクスチャ判定」(印刷内容の
+// 分布チェック)で除外しきれない、小さいが正当に見える候補が残ることがある。
+// 色・テクスチャによる誤検出除外が済んだ段階では、残る候補はいずれも
+// 「それらしい」直線の組み合わせであるため、最終選択は投票の強さではなく
+// 面積が最大のものを採用する(名刺内部の要素の境界は、名刺の外周より
+// 必ず小さいという前提に基づく)。
+function selectBestQuadCandidate(candidates) {
+  const sorted = [...candidates].sort((a, b) => b.area - a.area);
+  return sorted[0];
+}
+
+function computeSaturation(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  return mx === 0 ? 0 : (mx - mn) / mx;
+}
+
+// 直線(θ,ρ)に沿って進行方向にサンプリングし、法線方向の両側(perpOffsetだけ離れた位置)の
+// 平均彩度を求める
+function sampleLineSaturation(rgbData, width, height, angleDeg, rho, perpOffset) {
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosT = Math.cos(rad), sinT = Math.sin(rad);
+  const baseX = rho * cosT, baseY = rho * sinT;
+  const dirX = -sinT, dirY = cosT; // 直線の進行方向(法線と直交)
+
+  const diag = Math.sqrt(width * width + height * height);
+  const steps = 48;
+  let sumA = 0, sumB = 0, countA = 0, countB = 0;
+
+  for (let i = -steps / 2; i <= steps / 2; i++) {
+    const t = (i / (steps / 2)) * (diag / 2);
+    const x = baseX + dirX * t;
+    const y = baseY + dirY * t;
+    if (x < 0 || x >= width || y < 0 || y >= height) continue;
+
+    const ax = Math.round(x + cosT * perpOffset), ay = Math.round(y + sinT * perpOffset);
+    const bx = Math.round(x - cosT * perpOffset), by = Math.round(y - sinT * perpOffset);
+
+    if (ax >= 0 && ax < width && ay >= 0 && ay < height) {
+      const idx = (ay * width + ax) * 4;
+      sumA += computeSaturation(rgbData[idx], rgbData[idx + 1], rgbData[idx + 2]);
+      countA++;
+    }
+    if (bx >= 0 && bx < width && by >= 0 && by < height) {
+      const idx = (by * width + bx) * 4;
+      sumB += computeSaturation(rgbData[idx], rgbData[idx + 1], rgbData[idx + 2]);
+      countB++;
+    }
+  }
+  return {
+    satA: countA > 0 ? sumA / countA : 0,
+    satB: countB > 0 ? sumB / countB : 0,
+  };
+}
+
+const HOUGH_COLOR_BAR_SATURATION_THRESHOLD = 0.15; // 実測(紙/机:約0.01〜0.10、色付き印刷要素:約0.34〜0.35)の中間に設定
+const HOUGH_COLOR_SAMPLE_PERP_OFFSET = 8; // 直線からの法線方向オフセット(px)
+
+function isLikelyPrintedColorEdge(peak, rgbData, width, height) {
+  const { satA, satB } = sampleLineSaturation(rgbData, width, height, peak.angleDeg, peak.rho, HOUGH_COLOR_SAMPLE_PERP_OFFSET);
+  return Math.max(satA, satB) > HOUGH_COLOR_BAR_SATURATION_THRESHOLD;
+}
+
+// ------------------------------------------------------------
+// 内部テクスチャ判定: 「名刺は必ず文字・ロゴなど印刷内容を含む」という
+// 業務名刺特有の前提に基づく判別。実測の結果、名刺内部(文字あり)は
+// 8x8ブロックごとの局所標準偏差の90パーセンタイル値が約66〜72、
+// 一方、模様のない机の表面は約15〜29と、2倍以上の差があった
+// (文字の線が生む強い局所的な輝度変化が、机の微細テクスチャよりずっと
+// 強いため)。これにより、候補の枠内に実際に印刷内容があるかどうかを
+// 確認し、「模様のない背景だけを囲んだ誤検出」を除外できる。
+// (名刺内部に印刷が全くない場合は判別できないが、業務名刺でその状況は
+// 非現実的なため、実用上の前提として許容する)
+// ------------------------------------------------------------
+const HOUGH_MIN_INTERIOR_TEXTURE_SCORE = 40; // 実測(机:15〜29、名刺内部:66〜72)の中間に設定
+const HOUGH_TEXTURE_BLOCK_SIZE = 8;
+const HOUGH_TEXTURE_MARGIN_RATIO = 0.15; // 枠の端(境界線そのもの)を避けるための内側マージン
+
+function computeBlockTexturePercentile(gray, width, height, x0, x1, y0, y1) {
+  if (x1 <= x0 || y1 <= y0) return 0;
+  const block = HOUGH_TEXTURE_BLOCK_SIZE;
+  const stds = [];
+  for (let y = y0; y + block <= y1; y += block) {
+    for (let x = x0; x + block <= x1; x += block) {
+      let sum = 0, sumSq = 0, n = 0;
+      for (let dy = 0; dy < block; dy++) {
+        for (let dx = 0; dx < block; dx++) {
+          const v = gray[(y + dy) * width + (x + dx)];
+          sum += v; sumSq += v * v; n++;
+        }
+      }
+      const mean = sum / n;
+      const variance = Math.max(0, sumSq / n - mean * mean);
+      stds.push(Math.sqrt(variance));
+    }
+  }
+  if (stds.length === 0) return 0;
+  stds.sort((a, b) => a - b);
+  const idx = Math.floor(stds.length * 0.9);
+  return stds[Math.min(idx, stds.length - 1)];
+}
+
+// 名刺全体に印刷内容(文字・ロゴ)が均等に分布していることを確認する。
+// 実測の結果、「正しい名刺の枠」+「余分な背景を巻き込んだ誤検出の枠」を比べたとき、
+// 全体の90パーセンタイル値だけを見ると両方とも高い値になってしまう(誤検出の枠にも
+// 本物の名刺部分が一部含まれているため)。そこで、縦・横それぞれの方向に4分割し、
+// 「どの区画にも印刷内容がある」ことを要求する(全区画中の最小値を採用する)。
+// 縦横どちらの方向に余分な背景が付け足されるかは分からないため、
+// 長辺方向だけでなく縦横両方向を必ず確認する。
+function computeInteriorTextureScore(gray, width, height, bbox) {
+  const marginX = (bbox.maxX - bbox.minX) * HOUGH_TEXTURE_MARGIN_RATIO;
+  const marginY = (bbox.maxY - bbox.minY) * HOUGH_TEXTURE_MARGIN_RATIO;
+  const x0 = Math.max(0, Math.round(bbox.minX + marginX));
+  const x1 = Math.min(width, Math.round(bbox.maxX - marginX));
+  const y0 = Math.max(0, Math.round(bbox.minY + marginY));
+  const y1 = Math.min(height, Math.round(bbox.maxY - marginY));
+  if (x1 <= x0 || y1 <= y0) return 0;
+
+  const N = 4;
+  let minScore = Infinity;
+
+  // 縦方向(Y)に4分割
+  for (let i = 0; i < N; i++) {
+    const qy0 = y0 + Math.round(((y1 - y0) * i) / N);
+    const qy1 = y0 + Math.round(((y1 - y0) * (i + 1)) / N);
+    const score = computeBlockTexturePercentile(gray, width, height, x0, x1, qy0, qy1);
+    if (score < minScore) minScore = score;
+  }
+  // 横方向(X)に4分割
+  for (let i = 0; i < N; i++) {
+    const qx0 = x0 + Math.round(((x1 - x0) * i) / N);
+    const qx1 = x0 + Math.round(((x1 - x0) * (i + 1)) / N);
+    const score = computeBlockTexturePercentile(gray, width, height, qx0, qx1, y0, y1);
+    if (score < minScore) minScore = score;
+  }
+
+  return minScore === Infinity ? 0 : minScore;
+}
+
+function bboxOf(corners) {
+  const xs = corners.map((p) => p.x), ys = corners.map((p) => p.y);
+  return { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) };
+}
+
+let lastHoughDebugInfo = ""; // 直近のHough検出の各段階の件数(診断用)
+
+function detectCardCornersHough(canvasEl) {
+  const t0 = (typeof performance !== "undefined" ? performance.now() : Date.now());
+  const width = canvasEl.width, height = canvasEl.height;
+  const ctx = canvasEl.getContext("2d");
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const gray = toGrayscale(imageData);
+  const blurred = gaussianBlur5x5(gray, width, height);
+  const { gx, gy, mag } = sobelGradients(blurred, width, height);
+
+  const houghData = buildHoughAccumulator(mag, gx, gy, width, height);
+  if (!houghData) { lastHoughDebugInfo = "投票空間の構築に失敗(勾配が全て0)"; return null; }
+
+  const peaks = findHoughPeaks(houghData);
+  if (peaks.length < 4) { lastHoughDebugInfo = `直線候補が不足(${peaks.length}本)`; return null; }
+
+  // 彩度の高い(=名刺内部の色付き印刷要素である可能性が高い)直線候補を除外する
+  const colorFiltered = peaks.filter((p) => !isLikelyPrintedColorEdge(p, imageData.data, width, height));
+  const peaksToUse = colorFiltered.length >= 4 ? colorFiltered : peaks;
+
+  const candidates = buildQuadCandidatesFromPeaks(peaksToUse, width, height);
+  if (candidates.length === 0) {
+    lastHoughDebugInfo = `直線${peaks.length}本(色フィルタ後${colorFiltered.length}本)から四隅候補を構築できず`;
+    return null;
+  }
+
+  const valid = candidates.filter((c) => isPlausibleQuad(c.corners, width, height));
+  const pool = valid.length > 0 ? valid : candidates;
+
+  // 枠内に実際の印刷内容(文字・ロゴ)があるかを確認し、模様のない背景だけを
+  // 囲んだ誤検出候補を除外する
+  const textured = pool.filter((c) => computeInteriorTextureScore(gray, width, height, bboxOf(c.corners)) >= HOUGH_MIN_INTERIOR_TEXTURE_SCORE);
+  const finalPool = textured.length > 0 ? textured : pool;
+
+  const elapsedMs = Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0);
+  lastHoughDebugInfo = `候補${candidates.length}件→妥当${valid.length}件→テクスチャ通過${textured.length}件 (${elapsedMs}ms)`;
+
+  // 色・テクスチャによる誤検出候補の除外が済んだ段階では、残る候補は
+  // いずれも「それらしい」直線の組み合わせであるため、投票の強さではなく
+  // 面積が最大のものを名刺の外周とみなす(名刺内部のロゴ枠や文字ブロックの
+  // 境界は、外周より必ず小さいという前提に基づく)。
+  return selectBestQuadCandidate(finalPool).corners;
+}
+
+// ==========================================================
+// 手動補正: 四隅のドラッグ操作（マウス / タッチ両対応）
+// ==========================================================
+// キャンバスはCSSでmax-width:100%により縮小表示されるため、
+// 「画面上で何pxか」と「キャンバス内部の解像度で何pxか」は一致しない。
+// スマホ表示時にキャンバス内部解像度(最大1200px)に対して固定pxで
+// 当たり判定・描画半径を決めると、画面上では極端に小さくなってしまう。
+// そのため常に「画面上でのpx数」から逆算してキャンバス座標系の半径を求める。
+function getDisplayScale() {
+  const rect = sourceCanvas.getBoundingClientRect();
+  if (rect.width === 0) return 1;
+  return sourceCanvas.width / rect.width; // キャンバス内部px / 画面表示px
+}
+
+function getCanvasPos(evt) {
+  const rect = sourceCanvas.getBoundingClientRect();
+  const scaleX = sourceCanvas.width / rect.width;
+  const scaleY = sourceCanvas.height / rect.height;
+  const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+  const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+  return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+}
+
+function hitTestHandle(pos) {
+  if (!corners) return -1;
+  const hitRadius = HIT_RADIUS_SCREEN_PX * getDisplayScale();
+  let bestIndex = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < corners.length; i++) {
+    const dx = corners[i].x - pos.x;
+    const dy = corners[i].y - pos.y;
+    const dist = Math.hypot(dx, dy);
+    // 当たり判定の輪が重なる場合は「一番近い点」を優先する
+    if (dist <= hitRadius && dist < bestDist) { bestDist = dist; bestIndex = i; }
+  }
+  return bestIndex;
+}
+
+function onDragStart(evt) {
+  if (!corners) return;
+  const pos = getCanvasPos(evt);
+  draggingIndex = hitTestHandle(pos);
+  if (draggingIndex !== -1) evt.preventDefault();
+}
+
+function onDragMove(evt) {
+  if (draggingIndex === -1) return;
+  evt.preventDefault();
+  const pos = getCanvasPos(evt);
+  corners[draggingIndex].x = Math.max(0, Math.min(sourceCanvas.width, pos.x));
+  corners[draggingIndex].y = Math.max(0, Math.min(sourceCanvas.height, pos.y));
+  drawBase();
+}
+
+function onDragEnd() {
+  draggingIndex = -1;
+}
+
+sourceCanvas.addEventListener("mousedown", onDragStart);
+sourceCanvas.addEventListener("mousemove", onDragMove);
+window.addEventListener("mouseup", onDragEnd);
+sourceCanvas.addEventListener("touchstart", onDragStart, { passive: false });
+sourceCanvas.addEventListener("touchmove", onDragMove, { passive: false });
+sourceCanvas.addEventListener("touchend", onDragEnd);
+
+// ==========================================================
+// 描画: 元画像 + 検出/補正枠のオーバーレイ
+// ==========================================================
+function drawBase() {
+  const ctx = sourceCanvas.getContext("2d");
+  ctx.clearRect(0, 0, sourceCanvas.width, sourceCanvas.height);
+  ctx.drawImage(baseCanvas, 0, 0);
+
+  if (!corners) return;
+
+  ctx.strokeStyle = "#ff3b30";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  for (let i = 1; i < corners.length; i++) ctx.lineTo(corners[i].x, corners[i].y);
+  ctx.closePath();
+  ctx.stroke();
+
+  const handleRadius = HANDLE_RADIUS_SCREEN_PX * getDisplayScale();
+  corners.forEach((p) => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, handleRadius, 0, Math.PI * 2);
+    ctx.fillStyle = "#ff3b30";
+    ctx.fill();
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  });
+
+  // ドラッグ中は、指に隠れる部分を拡大して見せる「ルーペ」を表示する
+  if (draggingIndex !== -1) {
+    drawLoupe(ctx, corners[draggingIndex]);
+  }
+}
+
+// 指で隠れる部分を、指の位置から離れた場所に拡大表示する（虫眼鏡機能）
+function drawLoupe(ctx, pos) {
+  const scale = getDisplayScale();
+  const loupeRadius = LOUPE_RADIUS_SCREEN_PX * scale;
+  const offset = LOUPE_OFFSET_SCREEN_PX * scale;
+
+  // 指の上方向にルーペを出す。画面上端からはみ出す場合は下方向に出す。
+  // 左右方向はクランプしない(常にpos.xの真上/真下に置く)。クランプすると
+  // ルーペが指から横にずれて表示され、「十字線=指の位置」という対応が
+  // 視覚的に崩れて誤解を招くため(名刺の角は画像の端に近く、常にクランプが
+  // 働いてしまっていた)。画面端で円が多少見切れるのは実害がないので許容する。
+  let center = { x: pos.x, y: pos.y - offset };
+  if (center.y - loupeRadius < 0) center = { x: pos.x, y: pos.y + offset };
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(center.x, center.y, loupeRadius, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.clip();
+
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(center.x - loupeRadius, center.y - loupeRadius, loupeRadius * 2, loupeRadius * 2);
+
+  const srcRadius = loupeRadius / LOUPE_ZOOM;
+  ctx.drawImage(
+    baseCanvas,
+    pos.x - srcRadius, pos.y - srcRadius, srcRadius * 2, srcRadius * 2,
+    center.x - loupeRadius, center.y - loupeRadius, loupeRadius * 2, loupeRadius * 2
+  );
+
+  // ルーペ内に十字線を描き、正確な位置合わせをしやすくする
+  ctx.strokeStyle = "#ff3b30";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(center.x - 12, center.y);
+  ctx.lineTo(center.x + 12, center.y);
+  ctx.moveTo(center.x, center.y - 12);
+  ctx.lineTo(center.x, center.y + 12);
+  ctx.stroke();
+
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(center.x, center.y, loupeRadius, 0, Math.PI * 2);
+  ctx.strokeStyle = "#333";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+// ==========================================================
+// ③ 射影変換（トップダウン補正）: ホモグラフィをDLTで直接解く
+// ==========================================================
+warpBtn.addEventListener("click", () => {
+  if (!corners) return;
+  try {
+    warpCard(baseCanvas, corners, outputCanvas);
+    downloadBtn.disabled = false;
+    setStatus("スキャン完了。結果を確認し、問題なければPNGで保存してください。");
+  } catch (err) {
+    console.error(err);
+    setStatus("エラー: 補正処理中に例外が発生しました。詳細はコンソールを確認してください。（" + err.message + "）");
+  }
+});
+
+// 8x8の連立一次方程式をガウスの消去法（部分ピボット選択付き）で解く
+function solveLinearSystem(A, b) {
+  const n = A.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > maxVal) { maxVal = Math.abs(M[r][col]); pivotRow = r; }
+    }
+    if (pivotRow !== col) { const tmp = M[col]; M[col] = M[pivotRow]; M[pivotRow] = tmp; }
+
+    const pivot = M[col][col];
+    if (Math.abs(pivot) < 1e-9) {
+      throw new Error("連立方程式が特異です(4点が一直線上にある、または重複している可能性があります)");
+    }
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col] / pivot;
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+
+  const h = new Array(n);
+  for (let i = 0; i < n; i++) h[i] = M[i][n] / M[i][i];
+  return h;
+}
+
+// 出力座標(u,v) -> 入力座標(x,y) への射影変換(ホモグラフィ)を、
+// 4点の対応関係から直接求める(cv.getPerspectiveTransformの逆写像を自前実装)
+function computeInverseHomography(srcPts, dstPts) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const { x, y } = srcPts[i];
+    const { x: u, y: v } = dstPts[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]);
+    b.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]);
+    b.push(y);
+  }
+  const h = solveLinearSystem(A, b);
+  return h; // [h0..h7]、h8は1固定
+}
+
+function samplePixelBilinear(srcImageData, sx, sy, outData, outIdx) {
+  const { data, width, height } = srcImageData;
+  if (sx < 0 || sy < 0 || sx > width - 1 || sy > height - 1) {
+    outData[outIdx] = 255; outData[outIdx + 1] = 255; outData[outIdx + 2] = 255; outData[outIdx + 3] = 255;
+    return;
+  }
+  const x0 = Math.floor(sx), y0 = Math.floor(sy);
+  const x1 = Math.min(x0 + 1, width - 1), y1 = Math.min(y0 + 1, height - 1);
+  const fx = sx - x0, fy = sy - y0;
+
+  for (let c = 0; c < 4; c++) {
+    const p00 = data[(y0 * width + x0) * 4 + c];
+    const p10 = data[(y0 * width + x1) * 4 + c];
+    const p01 = data[(y1 * width + x0) * 4 + c];
+    const p11 = data[(y1 * width + x1) * 4 + c];
+    const top = p00 * (1 - fx) + p10 * fx;
+    const bottom = p01 * (1 - fx) + p11 * fx;
+    outData[outIdx + c] = top * (1 - fy) + bottom * fy;
+  }
+}
+
+function warpCard(canvasEl, cornerPts, outCanvasEl) {
+  const [tl, tr, br, bl] = cornerPts;
+
+  const widthTop = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+  const widthBottom = Math.hypot(br.x - bl.x, br.y - bl.y);
+  const outW = Math.max(1, Math.round(Math.max(widthTop, widthBottom)));
+
+  const heightLeft = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+  const heightRight = Math.hypot(br.x - tr.x, br.y - tr.y);
+  const outH = Math.max(1, Math.round(Math.max(heightLeft, heightRight)));
+
+  const srcPts = [tl, tr, br, bl];
+  const dstPts = [
+    { x: 0, y: 0 },
+    { x: outW - 1, y: 0 },
+    { x: outW - 1, y: outH - 1 },
+    { x: 0, y: outH - 1 },
+  ];
+
+  const H = computeInverseHomography(srcPts, dstPts); // (u,v) -> (x,y)
+
+  const srcCtx = canvasEl.getContext("2d");
+  const srcImageData = srcCtx.getImageData(0, 0, canvasEl.width, canvasEl.height);
+
+  outCanvasEl.width = outW;
+  outCanvasEl.height = outH;
+  const outCtx = outCanvasEl.getContext("2d");
+  const outImageData = outCtx.createImageData(outW, outH);
+  const outData = outImageData.data;
+
+  for (let v = 0; v < outH; v++) {
+    for (let u = 0; u < outW; u++) {
+      const denom = H[6] * u + H[7] * v + 1;
+      const sx = (H[0] * u + H[1] * v + H[2]) / denom;
+      const sy = (H[3] * u + H[4] * v + H[5]) / denom;
+      const outIdx = (v * outW + u) * 4;
+      samplePixelBilinear(srcImageData, sx, sy, outData, outIdx);
+    }
+  }
+
+  outCtx.putImageData(outImageData, 0, 0);
+}
+
+// ==========================================================
+// ④ 結果の保存 (PNG)
+// ==========================================================
+downloadBtn.addEventListener("click", () => {
+  outputCanvas.toBlob((blob) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `card_scan_${Date.now()}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, "image/png");
+});
+</script>
+
+</body>
+</html>
